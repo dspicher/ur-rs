@@ -5,6 +5,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
+ - Added `fountain::Limits`, `fountain::Decoder::with_limits` and `ur::Decoder::with_limits`. A decoder refuses a part that declares more fragments, a longer message, or more parts than its limits allow with `fountain::Error::LimitExceeded`, before allocating for it. A default decoder now takes at most 10,000 fragments, a message of at most 1 MiB, and keeps at most 40,000 parts; `fountain::Limits::UNBOUNDED` restores the previous, unbounded behaviour.
 
 ## [0.5.2](https://github.com/dspicher/ur-rs/releases/tag/0.5.2) - 2026-07-29
  - Decode URs case-insensitively.
