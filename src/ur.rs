@@ -333,6 +333,25 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// Builds a decoder that refuses parts beyond `limits`.
+    ///
+    /// # Examples
+    ///
+    /// See the documentation of [`crate::fountain::Limits`].
+    #[must_use]
+    pub const fn with_limits(limits: crate::fountain::Limits) -> Self {
+        Self {
+            fountain: crate::fountain::Decoder::with_limits(limits),
+            ur_type: None,
+        }
+    }
+
+    /// Returns the limits the decoder refuses parts beyond.
+    #[must_use]
+    pub const fn limits(&self) -> crate::fountain::Limits {
+        self.fountain.limits()
+    }
+
     /// Receives a URI representing a CBOR and `bytewords`-encoded fountain part
     /// into the decoder.
     ///
@@ -348,6 +367,7 @@ impl Decoder {
     ///  - The decoded byte payload may not be valid CBOR
     ///  - The CBOR-encoded fountain part may be inconsistent with previously received ones
     ///  - The UR type may differ from previously received parts
+    ///  - The part is beyond the decoder's limits, see [`crate::fountain::Limits`]
     ///
     /// In all these cases, an error will be returned.
     pub fn receive(&mut self, value: &str) -> Result<(), Error> {
@@ -738,5 +758,30 @@ mod tests {
             decoder.message().unwrap().as_deref(),
             Some(message.as_slice())
         );
+    }
+
+    #[test]
+    fn test_decoder_limits() {
+        use crate::fountain::Limits;
+
+        // declares 4,294,967,294 fragments for a message of 266 bytes
+        let hostile = "ur:bytes/4294967295-4294967294/lpcyzmzmzmzmcyzmzmzmzecfadbkcyadaoaxaafygagthsdpontoytkb";
+        let mut decoder = crate::Decoder::default();
+        assert!(matches!(
+            decoder.receive(hostile),
+            Err(Error::Fountain(crate::fountain::Error::LimitExceeded(_)))
+        ));
+        assert_eq!(decoder.fragment_count(), 0);
+
+        // the decoder is as it was
+        let mut encoder = crate::Encoder::bytes(b"data", 3).unwrap();
+        while !decoder.complete() {
+            decoder.receive(&encoder.next_part().unwrap()).unwrap();
+        }
+        assert_eq!(decoder.message().unwrap().as_deref(), Some(&b"data"[..]));
+
+        // limits are named, and asked back
+        let limits = Limits::default().with_max_fragment_count(40);
+        assert_eq!(crate::Decoder::with_limits(limits).limits(), limits);
     }
 }

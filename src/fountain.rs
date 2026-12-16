@@ -7,6 +7,11 @@
 //!
 //! A seeded `Xoshiro` RNG ensures that the receiver can reconstruct which segments
 //! were combined into the part.
+//!
+//! The decoder works by the numbers a part declares, so it checks them against
+//! its [`Limits`] first: a decoder built with [`Decoder::default`] refuses a part
+//! that declares more than 10,000 fragments or a message longer than 1 MiB, and
+//! keeps at most 40,000 parts.
 //! ```
 //! let xor =
 //!     |a: &[u8], b: &[u8]| -> Vec<_> { a.iter().zip(b.iter()).map(|(x1, x2)| x1 ^ x2).collect() };
@@ -101,6 +106,8 @@ pub enum Error {
     ExpectedItem,
     /// Invalid padding detected.
     InvalidPadding,
+    /// A limit of the decoder was exceeded, see [`Limits`].
+    LimitExceeded(Limit),
 }
 
 impl core::fmt::Display for Error {
@@ -116,6 +123,7 @@ impl core::fmt::Display for Error {
             Self::InconsistentPart => write!(f, "part is inconsistent with previous ones"),
             Self::ExpectedItem => write!(f, "expected item"),
             Self::InvalidPadding => write!(f, "invalid padding"),
+            Self::LimitExceeded(limit) => write!(f, "{limit}"),
         }
     }
 }
@@ -129,6 +137,152 @@ impl From<minicbor::decode::Error> for Error {
 impl From<minicbor::encode::Error<Infallible>> for Error {
     fn from(e: minicbor::encode::Error<Infallible>) -> Self {
         Self::CborEncode(e)
+    }
+}
+
+impl core::fmt::Display for Limit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::FragmentCount => {
+                write!(
+                    f,
+                    "the part declares more fragments than the decoder's limits allow"
+                )
+            }
+            Self::MessageLength => {
+                write!(
+                    f,
+                    "the part declares a longer message than the decoder's limits allow"
+                )
+            }
+            Self::ReceivedParts => {
+                write!(f, "the decoder holds as many parts as its limits allow")
+            }
+        }
+    }
+}
+
+/// The limit of a decoder that a part went beyond, carried by [`Error::LimitExceeded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// The part declares more fragments than the decoder's limits allow.
+    FragmentCount,
+    /// The part declares a longer message than the decoder's limits allow.
+    MessageLength,
+    /// The decoder holds as many parts as its limits allow.
+    ReceivedParts,
+}
+
+/// What a [`Decoder`] accepts, in the numbers a part declares.
+///
+/// A part says how many fragments its message was split into, how long the
+/// message is, and how long a fragment is, and the decoder works by those
+/// numbers before it has anything to check them against: it allocates in
+/// proportion to the fragment count. A decoder without limits is made to ask
+/// for tens of gigabytes by one string of about a hundred characters that
+/// declares a fragment count near `u32::MAX`. So every decoder has limits,
+/// and a part beyond them is refused with [`Error::LimitExceeded`] before the
+/// decoder allocates for it, leaving the decoder as it was.
+///
+/// A decoder built with [`Decoder::default`] takes a message of at most 1 MiB,
+/// split into at most 10,000 fragments, and keeps at most 40,000 parts. A QR
+/// code holds under 3,000 bytes, a fragment of about 1,450 bytes in Bytewords,
+/// so a message of 1 MiB is about 720 fragments, far inside the 10,000; and
+/// the fountain needs of the order of one part per fragment. A part kept costs
+/// its fragment and a list of indexes, at most one per fragment; computing the
+/// indexes of one part allocates about 560,000 bytes in all, 340,000 at the
+/// most at once. A device with a small heap names its own numbers, low enough
+/// that the parts it keeps fit:
+///
+/// ```
+/// use ur::Decoder;
+/// use ur::fountain::Limits;
+///
+/// let limits = Limits::default()
+///     .with_max_fragment_count(40)
+///     .with_max_message_length(8 * 1024)
+///     .with_max_received_parts(46);
+/// let mut decoder = Decoder::with_limits(limits);
+/// assert_eq!(decoder.limits(), limits);
+///
+/// // declares 4,294,967,294 fragments for a message of 266 bytes: refused,
+/// // and the decoder is as it was
+/// let hostile =
+///     "ur:bytes/4294967295-4294967294/lpcyzmzmzmzmcyzmzmzmzecfadbkcyadaoaxaafygagthsdpontoytkb";
+/// assert!(decoder.receive(hostile).is_err());
+/// assert_eq!(decoder.fragment_count(), 0);
+/// ```
+///
+/// [`Limits::UNBOUNDED`] takes the limits off, as decoders were before they had
+/// any: only for input that is trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    fragment_count: usize,
+    message_length: usize,
+    received_parts: usize,
+}
+
+impl Limits {
+    /// The limits of a decoder built with [`Decoder::default`]: 10,000
+    /// fragments, a message of 1 MiB, 40,000 parts kept.
+    pub const DEFAULT: Self = Self {
+        fragment_count: 10_000,
+        message_length: 1 << 20,
+        received_parts: 40_000,
+    };
+
+    /// No limits at all. Only for input that is trusted.
+    pub const UNBOUNDED: Self = Self {
+        fragment_count: usize::MAX,
+        message_length: usize::MAX,
+        received_parts: usize::MAX,
+    };
+
+    /// Sets the greatest number of fragments a part may declare its message
+    /// was split into.
+    #[must_use]
+    pub const fn with_max_fragment_count(mut self, n: usize) -> Self {
+        self.fragment_count = n;
+        self
+    }
+
+    /// Sets the greatest message length a part may declare, in bytes.
+    #[must_use]
+    pub const fn with_max_message_length(mut self, n: usize) -> Self {
+        self.message_length = n;
+        self
+    }
+
+    /// Sets how many parts the decoder keeps. A message needs of the order of
+    /// one part per fragment; raise this with the fragment count.
+    #[must_use]
+    pub const fn with_max_received_parts(mut self, n: usize) -> Self {
+        self.received_parts = n;
+        self
+    }
+
+    /// Returns the greatest number of fragments a part may declare.
+    #[must_use]
+    pub const fn max_fragment_count(&self) -> usize {
+        self.fragment_count
+    }
+
+    /// Returns the greatest message length a part may declare, in bytes.
+    #[must_use]
+    pub const fn max_message_length(&self) -> usize {
+        self.message_length
+    }
+
+    /// Returns how many parts the decoder keeps.
+    #[must_use]
+    pub const fn max_received_parts(&self) -> usize {
+        self.received_parts
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -284,9 +438,36 @@ pub struct Decoder {
     message_length: usize,
     checksum: u32,
     fragment_length: usize,
+    limits: Limits,
 }
 
 impl Decoder {
+    /// Builds a decoder that refuses parts beyond `limits`.
+    ///
+    /// # Examples
+    ///
+    /// See the documentation of [`Limits`].
+    #[must_use]
+    pub const fn with_limits(limits: Limits) -> Self {
+        Self {
+            decoded: alloc::collections::btree_map::BTreeMap::new(),
+            received: alloc::collections::btree_set::BTreeSet::new(),
+            buffer: alloc::collections::btree_map::BTreeMap::new(),
+            queue: Vec::new(),
+            sequence_count: 0,
+            message_length: 0,
+            checksum: 0,
+            fragment_length: 0,
+            limits,
+        }
+    }
+
+    /// Returns the limits the decoder refuses parts beyond.
+    #[must_use]
+    pub const fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// Receives a fountain-encoded part into the decoder.
     ///
     /// # Examples
@@ -297,6 +478,10 @@ impl Decoder {
     ///
     /// If the part would fail [`validate`] because it is inconsistent
     /// with previously received parts, an error will be returned.
+    ///
+    /// A part beyond the decoder's [`Limits`] is refused with
+    /// [`Error::LimitExceeded`] before the decoder allocates for it, and the
+    /// decoder is left as it was.
     ///
     /// [`validate`]: Decoder::validate
     pub fn receive(&mut self, part: Part) -> Result<bool, Error> {
@@ -310,6 +495,16 @@ impl Decoder {
         }
         if part.sequence == 0 {
             return Err(Error::InvalidSequence);
+        }
+        // The numbers a part declares are checked before the decoder works by them.
+        if part.sequence_count > self.limits.fragment_count {
+            return Err(Error::LimitExceeded(Limit::FragmentCount));
+        }
+        if part.message_length > self.limits.message_length {
+            return Err(Error::LimitExceeded(Limit::MessageLength));
+        }
+        if self.received.len() >= self.limits.received_parts {
+            return Err(Error::LimitExceeded(Limit::ReceivedParts));
         }
 
         if self.received.is_empty() {
@@ -467,6 +662,13 @@ impl Decoder {
     #[must_use]
     pub fn validate(&self, part: &Part) -> bool {
         if self.received.is_empty() {
+            return false;
+        }
+
+        if part.sequence_count > self.limits.fragment_count
+            || part.message_length > self.limits.message_length
+            || self.received.len() >= self.limits.received_parts
+        {
             return false;
         }
 
@@ -1223,5 +1425,142 @@ mod tests {
             decoder.message().unwrap_err().to_string(),
             "invalid checksum"
         );
+    }
+
+    #[test]
+    fn test_limits_refuse_a_part_declaring_too_many_fragments() {
+        // What a string of about a hundred characters can declare. Without the
+        // check the decoder would ask for eight bytes per fragment here.
+        let mut decoder = Decoder::default();
+        let part = Part {
+            sequence: u32::MAX as usize,
+            sequence_count: u32::MAX as usize - 1,
+            message_length: 266,
+            checksum: 0x0102_0304,
+            data: vec![1, 2, 3, 4],
+        };
+        assert!(matches!(
+            decoder.receive(part),
+            Err(Error::LimitExceeded(Limit::FragmentCount))
+        ));
+        // refused before anything was allocated for it: the decoder is as it was
+        assert!(!decoder.complete());
+        assert_eq!(decoder.fragment_count(), 0);
+        assert_eq!(decoder.resolved_fragment_count(), None);
+
+        // and it takes an honest part after that
+        let mut encoder = Encoder::new(b"data", 3).unwrap();
+        assert!(decoder.receive(encoder.next_part()).unwrap());
+        assert_eq!(decoder.fragment_count(), 2);
+    }
+
+    #[test]
+    fn test_limits_refuse_a_part_declaring_a_too_long_message() {
+        let limits = Limits::UNBOUNDED.with_max_message_length(8 * 1024);
+        let mut encoder = Encoder::new(&[7u8; 8 * 1024 + 1], 100).unwrap();
+        let part = encoder.next_part();
+        assert!(matches!(
+            Decoder::with_limits(limits).receive(part),
+            Err(Error::LimitExceeded(Limit::MessageLength))
+        ));
+
+        // a message of exactly that length decodes
+        let mut encoder = Encoder::new(&[7u8; 8 * 1024], 100).unwrap();
+        let mut decoder = Decoder::with_limits(limits);
+        while !decoder.complete() {
+            assert!(decoder.receive(encoder.next_part()).unwrap());
+        }
+        assert_eq!(
+            decoder.message().unwrap().as_deref(),
+            Some(&[7u8; 8 * 1024][..])
+        );
+    }
+
+    #[test]
+    fn test_limits_refuse_parts_beyond_the_count_kept() {
+        let limits = Limits::default().with_max_received_parts(2);
+        let mut encoder = Encoder::new(b"some data to split", 3).unwrap();
+        let mut decoder = Decoder::with_limits(limits);
+
+        let first = encoder.next_part();
+        assert!(decoder.receive(first.clone()).unwrap());
+        // the same part again is not another part kept
+        assert!(!decoder.receive(first).unwrap());
+        let second = encoder.next_part();
+        assert!(decoder.receive(second).unwrap());
+        assert_eq!(decoder.resolved_fragment_count(), Some(2));
+
+        // a third part is refused, and the two kept are still there
+        let third = encoder.next_part();
+        assert!(matches!(
+            decoder.receive(third),
+            Err(Error::LimitExceeded(Limit::ReceivedParts))
+        ));
+        assert_eq!(decoder.resolved_fragment_count(), Some(2));
+        assert!(!decoder.validate(&encoder.next_part()));
+
+        // a decoder that completed before its limits are reached keeps answering
+        let mut encoder = Encoder::new(b"data", 3).unwrap();
+        let mut decoder = Decoder::with_limits(limits);
+        let parts: Vec<_> = (0..4).map(|_| encoder.next_part()).collect();
+        assert!(decoder.receive(parts[0].clone()).unwrap());
+        assert!(decoder.receive(parts[1].clone()).unwrap());
+        assert!(decoder.complete());
+        assert!(!decoder.receive(parts[2].clone()).unwrap());
+    }
+
+    #[test]
+    fn test_limits_unbounded_take_what_a_part_declares() {
+        let mut decoder = Decoder::with_limits(Limits::UNBOUNDED);
+        assert_eq!(decoder.limits(), Limits::UNBOUNDED);
+
+        // more fragments than a default decoder takes
+        let part = Part {
+            sequence: 20_001,
+            sequence_count: 20_000,
+            message_length: 266,
+            checksum: 0x0102_0304,
+            data: vec![1, 2, 3, 4],
+        };
+        // a default decoder refuses it
+        assert!(Decoder::default().receive(part.clone()).is_err());
+        assert!(decoder.receive(part).unwrap());
+        assert_eq!(decoder.fragment_count(), 20_000);
+    }
+
+    #[test]
+    fn test_default_limits() {
+        let limits = Limits::default();
+        assert_eq!(limits, Limits::DEFAULT);
+        assert_eq!(limits.max_fragment_count(), 10_000);
+        assert_eq!(limits.max_message_length(), 1 << 20);
+        assert_eq!(limits.max_received_parts(), 40_000);
+        assert_eq!(Decoder::default().limits(), Limits::DEFAULT);
+
+        // the builders change one number and keep the others
+        let limits = limits.with_max_fragment_count(5);
+        assert_eq!(limits.max_fragment_count(), 5);
+        assert_eq!(limits.max_message_length(), 1 << 20);
+        assert_eq!(limits.max_received_parts(), 40_000);
+        let limits = limits.with_max_message_length(6).with_max_received_parts(7);
+        assert_eq!(limits.max_fragment_count(), 5);
+        assert_eq!(limits.max_message_length(), 6);
+        assert_eq!(limits.max_received_parts(), 7);
+    }
+
+    #[test]
+    fn test_the_largest_message_the_defaults_take_decodes() {
+        // 1 MiB in fragments that fit a QR code
+        let message = vec![42u8; 1 << 20];
+        let mut encoder = Encoder::new(&message, 1_000).unwrap();
+        assert!(encoder.fragment_count() < 10_000);
+        let mut decoder = Decoder::default();
+        let mut parts = 0;
+        while !decoder.complete() {
+            assert!(decoder.receive(encoder.next_part()).unwrap());
+            parts += 1;
+            assert!(parts < 40_000);
+        }
+        assert_eq!(decoder.message().unwrap().as_deref(), Some(&message[..]));
     }
 }
